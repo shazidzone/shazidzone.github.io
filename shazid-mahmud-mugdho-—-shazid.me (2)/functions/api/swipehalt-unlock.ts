@@ -1,180 +1,44 @@
 import { SlidingWindowRateLimiter } from '../../src/utils/contactValidation';
+import {
+  ACTIONS,
+  EMAIL_RE,
+  INSTALL_ID_RE,
+  REQUEST_CODE_RE,
+  SwipehaltEnv,
+  UnlockRequest,
+  checkCharsValid,
+  corsPreflight,
+  jsonResponse,
+  newRequestId,
+  resolveSettings,
+  saveRequest,
+  sendAdminCopyEmail,
+  sendTelegramRequest
+} from '../../src/utils/swipehalt';
 
 /**
- * Swipehalt Hard Lock — Web Unlock Request endpoint.
+ * Swipehalt Hard Lock — Web Unlock Request intake.
  *
- * Receives unlock requests from the public page at
- * https://ogrolabs.dev/swipehalt/unlock and delivers them to Ogro Labs
- * using the same free delivery setup as the contact form:
- *   1. Email via Resend (onboarding@resend.dev -> hello@shazid.me)
- *   2. Instant Telegram copy (existing bot secrets in Pages dashboard)
+ * Public page: https://ogrolabs.dev/swipehalt/unlock
+ * Stores the request in KV (PENDING), then notifies the admin on Telegram
+ * with 1-tap Approve / Reject inline buttons, plus an email record copy.
  *
- * SECURITY: This endpoint contains NO app secret and NO PIN/HMAC logic.
- * It only forwards the request details the user voluntarily submitted.
- * PIN generation stays in the private offline admin panel.
+ * SECURITY: No app secret and no PIN/HMAC generation for delivery happens
+ * here beyond check-char verification of the submitted code. The secret
+ * lives only in server env / KV settings and is never exposed to clients.
  */
-
-export interface Env {
-  // Free Telegram forward (existing bot secrets, already set in Pages dashboard).
-  TELEGRAM_BOT_TOKEN?: string;
-  TELEGRAM_CHAT_ID?: string;
-  // Free automatic mail via Resend (server-friendly HTTPS API).
-  // The key lives only as a Pages secret, never in code.
-  RESEND_API_KEY?: string;
-}
-
-const CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': 'https://ogrolabs.dev',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Max-Age': '86400',
-  Vary: 'Origin'
-};
 
 const rateLimiter = new SlidingWindowRateLimiter(5, 15 * 60 * 1000);
 
-const INSTALL_ID_RE = /^[0-9a-f]{16}$/i;
-const REQUEST_CODE_RE = /^SH-\d{4}-[0-9A-HJKMNP-TV-Z]{2}$/i;
-const ACTIONS: Record<string, string> = {
-  UNLOCK_RELIEF_30M: '30-minute emergency relief',
-  UNLOCK_END_LOCK: 'End Hard Lock'
-};
-
-function jsonResponse(body: Record<string, unknown>, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      ...CORS_HEADERS
-    }
-  });
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-interface UnlockRequest {
-  installId: string;
-  code: string;
-  action: string;
-  actionLabel: string;
-  contact: string;
-  reason: string;
-}
-
-async function sendViaResend(env: Env, req: UnlockRequest): Promise<boolean> {
-  const apiKey = env.RESEND_API_KEY;
-  if (!apiKey) return false;
-  try {
-    const subject = `Swipehalt unlock request ${req.code} — ${req.actionLabel}`;
-    const lines = [
-      `Install ID: ${req.installId}`,
-      `Request code: ${req.code}`,
-      `Action: ${req.action} (${req.actionLabel})`,
-      `Send PIN to: ${req.contact}`,
-      '',
-      'Reason:',
-      req.reason,
-      '',
-      'Note: the request code expires 2 hours after creation in the app.',
-      'Review in the offline admin panel and send the single-use 6-digit PIN to the contact above.'
-    ];
-    const html =
-      `<p><strong>Install ID:</strong> ${escapeHtml(req.installId)}</p>` +
-      `<p><strong>Request code:</strong> ${escapeHtml(req.code)}</p>` +
-      `<p><strong>Action:</strong> ${escapeHtml(req.action)} (${escapeHtml(req.actionLabel)})</p>` +
-      `<p><strong>Send PIN to:</strong> ${escapeHtml(req.contact)}</p>` +
-      `<p><strong>Reason:</strong><br>${escapeHtml(req.reason).replace(/\n/g, '<br>')}</p>` +
-      `<p><em>Note: the request code expires 2 hours after creation in the app. ` +
-      `Review in the offline admin panel and send the single-use 6-digit PIN to the contact above.</em></p>`;
-    const payload: Record<string, unknown> = {
-      from: 'Swipehalt Unlock <onboarding@resend.dev>',
-      to: ['hello@shazid.me'],
-      subject,
-      html,
-      text: lines.join('\n')
-    };
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(req.contact)) {
-      payload.reply_to = req.contact;
-    }
-    const response = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload)
-    });
-    if (!response.ok) return false;
-    const data = (await response.json()) as { id?: string };
-    return Boolean(data.id);
-  } catch {
-    return false;
-  }
-}
-
-async function forwardTelegram(
-  env: Env,
-  waitUntil: ((promise: Promise<unknown>) => void) | undefined,
-  req: UnlockRequest
-): Promise<boolean> {
-  try {
-    const token = env.TELEGRAM_BOT_TOKEN;
-    const chatId = env.TELEGRAM_CHAT_ID;
-    if (!token || !chatId) return false;
-    const safeReason = req.reason.length > 3000 ? req.reason.slice(0, 3000) + '…' : req.reason;
-    const text =
-      '🔓 Swipehalt unlock request\n' +
-      `Code: ${req.code}\n` +
-      `Install ID: ${req.installId}\n` +
-      `Action: ${req.action} (${req.actionLabel})\n` +
-      `Send PIN to: ${req.contact}\n\n` +
-      `Reason: ${safeReason}\n\n` +
-      'Code expires 2 hours after creation in the app.';
-    const send = fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text })
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error('telegram send failed');
-        const data = (await res.json()) as { ok?: boolean };
-        if (!data.ok) throw new Error('telegram send not ok');
-      })
-      .catch(() => {
-        throw new Error('telegram send failed');
-      });
-    if (waitUntil) {
-      // Still surface success/failure to the caller: await the send, but
-      // register it with waitUntil so it is not cut off after the response.
-      waitUntil(send.catch(() => {}));
-    }
-    await send;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export const onRequestOptions = async (): Promise<Response> => {
-  return new Response(null, { status: 204, headers: CORS_HEADERS });
-};
+export const onRequestOptions = async (): Promise<Response> => corsPreflight();
 
 export const onRequestPost = async (context: {
   request: Request;
-  env: Env;
+  env: SwipehaltEnv;
   waitUntil?: (promise: Promise<unknown>) => void;
 }): Promise<Response> => {
-  const { request, env, waitUntil } = context;
+  const { request, env } = context;
 
-  // 1. Rate limiting per client IP
   const clientIp =
     request.headers.get('CF-Connecting-IP') ||
     request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
@@ -192,7 +56,6 @@ export const onRequestPost = async (context: {
     );
   }
 
-  // 2. Parse & validate JSON body
   let rawBody: unknown;
   try {
     rawBody = await request.json();
@@ -207,7 +70,12 @@ export const onRequestPost = async (context: {
   const installId = typeof body.installId === 'string' ? body.installId.trim().toLowerCase() : '';
   const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
   const action = typeof body.action === 'string' ? body.action.trim().toUpperCase() : '';
-  const contact = typeof body.contact === 'string' ? body.contact.trim() : '';
+  const userEmail =
+    typeof body.userEmail === 'string'
+      ? body.userEmail.trim()
+      : typeof body.contact === 'string'
+        ? body.contact.trim()
+        : '';
   const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
 
   const fieldErrors: Record<string, string> = {};
@@ -220,8 +88,8 @@ export const onRequestPost = async (context: {
   if (!ACTIONS[action]) {
     fieldErrors.action = 'Please choose an unlock action.';
   }
-  if (contact.length < 3 || contact.length > 200) {
-    fieldErrors.contact = 'Please tell us where to send your PIN.';
+  if (!EMAIL_RE.test(userEmail) || userEmail.length > 200) {
+    fieldErrors.userEmail = 'Enter a valid email address for your PIN.';
   }
   if (reason.length < 15 || reason.length > 2000) {
     fieldErrors.reason = 'Please write at least 15 characters.';
@@ -239,37 +107,92 @@ export const onRequestPost = async (context: {
     );
   }
 
+  if (!env.VISITS) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'STORAGE_NOT_CONFIGURED',
+        error: 'Request storage is not configured. Please email support@shazid.me with your request code.'
+      },
+      503
+    );
+  }
+
+  const settings = await resolveSettings(env);
+
+  // Check-char verification (forged-code protection).
+  let checkChars: UnlockRequest['checkChars'] = 'unchecked';
+  if (settings.appSecret) {
+    const valid = await checkCharsValid(settings.appSecret, code);
+    checkChars = valid ? 'valid' : 'invalid';
+    if (!valid && settings.strictCheckChars) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'INVALID_CODE',
+          error: 'This request code is invalid. Please generate a fresh code in the Swipehalt app and try again.'
+        },
+        422
+      );
+    }
+  }
+
   const unlockRequest: UnlockRequest = {
+    requestId: newRequestId(),
     installId,
     code,
     action,
-    actionLabel: ACTIONS[action],
-    contact,
-    reason
+    userEmail,
+    reason,
+    status: 'PENDING',
+    createdAt: Date.now(),
+    checkChars
   };
 
-  // 3. Deliver via Resend email + Telegram copy (existing free setup).
-  const [resendOk, telegramOk] = await Promise.all([
-    sendViaResend(env, unlockRequest),
-    forwardTelegram(env, waitUntil, unlockRequest)
-  ]);
+  await saveRequest(env, unlockRequest);
 
-  if (resendOk || telegramOk) {
-    return jsonResponse({
-      ok: true,
-      provider: resendOk ? 'resend' : 'telegram',
-      telegram: telegramOk,
-      message: 'Your unlock request has been delivered to Ogro Labs.'
-    });
+  // Notify admin on Telegram with Approve / Reject buttons.
+  const telegram = await sendTelegramRequest(settings, unlockRequest);
+  if (telegram.ok && telegram.messageId) {
+    unlockRequest.telegramMessageId = telegram.messageId;
+    unlockRequest.telegramChatId = settings.chatId;
+    await saveRequest(env, unlockRequest);
   }
 
-  return jsonResponse(
-    {
-      ok: false,
-      code: 'DELIVERY_NOT_CONFIGURED',
-      error:
-        'We could not deliver your request right now. Please email support@shazid.me with your request code and try again.'
-    },
-    503
+  // Email record copy to hello@shazid.me (existing free delivery route).
+  const emailCopy = await sendAdminCopyEmail(
+    env,
+    `Swipehalt unlock request ${code} — ${ACTIONS[action]}`,
+    [
+      `Install ID: ${installId}`,
+      `Request code: ${code}`,
+      `Action: ${action} (${ACTIONS[action]})`,
+      `User email: ${userEmail}`,
+      '',
+      'Reason:',
+      reason,
+      '',
+      'Approve or reject from Telegram, or in the web admin panel:',
+      'https://ogrolabs.dev/swipehalt/admin',
+      'Code expires 2 hours after creation in the app.'
+    ]
   );
+
+  if (!telegram.ok && !emailCopy.ok) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'DELIVERY_FAILED',
+        error:
+          'Your request was saved but we could not notify the admin right now. Please also email support@shazid.me with your request code.'
+      },
+      502
+    );
+  }
+
+  return jsonResponse({
+    ok: true,
+    requestId: unlockRequest.requestId,
+    message: 'Your unlock request has been received.'
+  });
 };
