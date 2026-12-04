@@ -1,3 +1,4 @@
+import { SlidingWindowRateLimiter } from '../../src/utils/contactValidation';
 import {
   ACTIONS,
   INSTALL_ID_RE,
@@ -21,10 +22,19 @@ import {
  * Swipehalt — protected web admin API.
  *
  * Admin page: https://ogrolabs.dev/swipehalt/admin
- * Auth: Authorization: Bearer <ADMIN_PASSWORD> (the existing shazid.me
- * admin password secret). Secret values are never returned to the client —
- * settings responses only report whether each value is configured.
+ * Auth: Authorization: Bearer <password>. Two passwords are accepted:
+ *   1. The existing shazid.me ADMIN_PASSWORD server secret.
+ *   2. A Swipehalt-only admin password (only its SHA-256 hash is in code;
+ *      rotate by replacing the hash). Added 2026-12-04 after the owner
+ *      could not recall the shared admin password.
+ * Secret values are never returned to the client — settings responses only
+ * report whether each value is configured.
  */
+
+const SWIPEHALT_ADMIN_PASSWORD_SHA256 =
+  'be93c9774d76ed4df506c0a1201572c35988fc9260cb118f3aba4da63742420d';
+
+const authFailLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
 
 function timingSafeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -33,12 +43,18 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function isAuthorized(request: Request, env: SwipehaltEnv): boolean {
-  const expected = env.ADMIN_PASSWORD || '';
-  if (!expected) return false;
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function isAuthorized(request: Request, env: SwipehaltEnv): Promise<boolean> {
   const header = request.headers.get('Authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  return token.length > 0 && timingSafeEqual(token, expected);
+  if (!token) return false;
+  if (env.ADMIN_PASSWORD && timingSafeEqual(token, env.ADMIN_PASSWORD)) return true;
+  const hash = await sha256Hex(token);
+  return timingSafeEqual(hash, SWIPEHALT_ADMIN_PASSWORD_SHA256);
 }
 
 export const onRequestOptions = async (): Promise<Response> => corsPreflight();
@@ -49,13 +65,22 @@ export const onRequestPost = async (context: {
 }): Promise<Response> => {
   const { request, env } = context;
 
-  if (!env.ADMIN_PASSWORD) {
-    return jsonResponse(
-      { ok: false, code: 'ADMIN_NOT_CONFIGURED', error: 'Admin password is not configured on the server.' },
-      503
-    );
-  }
-  if (!isAuthorized(request, env)) {
+  if (!(await isAuthorized(request, env))) {
+    const clientIp =
+      request.headers.get('CF-Connecting-IP') ||
+      request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
+      'unknown-ip';
+    const rateStatus = authFailLimiter.check(clientIp);
+    if (!rateStatus.allowed) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'RATE_LIMITED',
+          error: `Too many failed login attempts. Please wait ${rateStatus.retryAfterSeconds} seconds.`
+        },
+        429
+      );
+    }
     return jsonResponse({ ok: false, code: 'UNAUTHORIZED', error: 'Invalid admin password.' }, 401);
   }
   if (!env.VISITS) {
