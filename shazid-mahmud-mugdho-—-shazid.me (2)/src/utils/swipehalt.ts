@@ -17,7 +17,7 @@
 
 export interface KVNamespaceLike {
   get: (key: string) => Promise<string | null>;
-  put: (key: string, value: string) => Promise<void>;
+  put: (key: string, value: string, options?: { expirationTtl?: number }) => Promise<void>;
   list: (options: { prefix: string; limit?: number }) => Promise<{
     keys: Array<{ name: string }>;
   }>;
@@ -162,9 +162,14 @@ export function newRequestId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Request records auto-delete 30 days after their last update (privacy policy). */
+const REQUEST_TTL_SECONDS = 30 * 24 * 60 * 60;
+
 export async function saveRequest(env: SwipehaltEnv, req: UnlockRequest): Promise<void> {
   if (!env.VISITS) throw new Error('KV_NOT_BOUND');
-  await env.VISITS.put(REQUEST_PREFIX + req.requestId, JSON.stringify(req));
+  await env.VISITS.put(REQUEST_PREFIX + req.requestId, JSON.stringify(req), {
+    expirationTtl: REQUEST_TTL_SECONDS
+  });
 }
 
 export async function getRequest(
