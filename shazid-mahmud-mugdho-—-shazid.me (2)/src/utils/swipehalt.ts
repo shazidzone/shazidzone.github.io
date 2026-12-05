@@ -654,7 +654,13 @@ export async function decideRequest(
   decision: 'APPROVED' | 'REJECTED',
   via: 'telegram' | 'admin' | 'ai'
 ): Promise<DecisionResult> {
-  const req = await getRequest(env, requestId);
+  // KV reads can lag writes by a few seconds; if the admin taps Approve
+  // immediately, retry briefly instead of reporting NOT_FOUND.
+  let req = await getRequest(env, requestId);
+  for (let attempt = 0; !req && attempt < 3; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    req = await getRequest(env, requestId);
+  }
   if (!req) {
     return { ok: false, status: 'NOT_FOUND', alreadyDecided: false, emailSent: false, error: 'Request not found.' };
   }
