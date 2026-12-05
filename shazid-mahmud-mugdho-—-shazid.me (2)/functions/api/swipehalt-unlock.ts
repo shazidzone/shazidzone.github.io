@@ -227,9 +227,12 @@ export const onRequestPost = async (context: {
   // Manual path: notify admin on Telegram with Approve / Reject buttons.
   const telegram = await sendTelegramRequest(settings, unlockRequest);
   if (telegram.ok && telegram.messageId) {
-    unlockRequest.telegramMessageId = telegram.messageId;
-    unlockRequest.telegramChatId = settings.chatId;
-    await saveRequest(env, unlockRequest);
+    // Re-read before saving: the admin may have already tapped Approve,
+    // and saving our stale PENDING copy would undo that decision.
+    const fresh = (await getRequest(env, unlockRequest.requestId)) || unlockRequest;
+    fresh.telegramMessageId = telegram.messageId;
+    fresh.telegramChatId = settings.chatId;
+    await saveRequest(env, fresh);
   }
 
   // Email record copy to hello@shazid.me (existing free delivery route).
