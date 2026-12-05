@@ -44,6 +44,20 @@ export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SETTINGS_KEY = 'swipehalt:settings';
 const REQUEST_PREFIX = 'swipehalt:req:';
 
+export type AiMode = 'off' | 'shadow' | 'auto';
+
+/** One OpenAI-compatible AI provider configured by the admin. */
+export interface AiProvider {
+  id: string;
+  name: string;
+  /** e.g. https://api.groq.com/openai/v1 — /chat/completions is appended. */
+  baseUrl: string;
+  /** Server-side only; never returned to any client. */
+  apiKey: string;
+  model: string;
+  enabled: boolean;
+}
+
 export interface SwipehaltSettings {
   botToken?: string;
   chatId?: string;
@@ -51,6 +65,8 @@ export interface SwipehaltSettings {
   strictCheckChars?: boolean;
   webhookSecret?: string;
   webhookRegisteredAt?: number;
+  aiMode?: AiMode;
+  aiProviders?: AiProvider[];
 }
 
 export interface ResolvedSettings {
@@ -61,9 +77,21 @@ export interface ResolvedSettings {
   webhookSecret: string;
   webhookRegisteredAt: number | null;
   secretSource: 'env' | 'kv' | 'none';
+  aiMode: AiMode;
+  aiProviders: AiProvider[];
 }
 
 export type RequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+/** AI review outcome recorded on a request (never contains a PIN). */
+export interface AiReview {
+  verdict: 'approve' | 'escalate' | 'error';
+  explanation: string;
+  provider?: string;
+  model?: string;
+  mode: AiMode;
+  reviewedAt: number;
+}
 
 export interface UnlockRequest {
   requestId: string;
@@ -75,12 +103,13 @@ export interface UnlockRequest {
   status: RequestStatus;
   createdAt: number;
   decidedAt?: number;
-  decidedVia?: 'telegram' | 'admin';
+  decidedVia?: 'telegram' | 'admin' | 'ai';
   emailSent?: boolean;
   emailError?: string;
   checkChars: 'valid' | 'invalid' | 'unchecked';
   telegramMessageId?: number;
   telegramChatId?: string;
+  ai?: AiReview;
 }
 
 // ---------------------------------------------------------------------------
@@ -117,7 +146,9 @@ export async function resolveSettings(env: SwipehaltEnv): Promise<ResolvedSettin
     strictCheckChars: stored.strictCheckChars === true,
     webhookSecret: (stored.webhookSecret || '').trim(),
     webhookRegisteredAt: stored.webhookRegisteredAt ?? null,
-    secretSource: envSecret ? 'env' : kvSecret ? 'kv' : 'none'
+    secretSource: envSecret ? 'env' : kvSecret ? 'kv' : 'none',
+    aiMode: stored.aiMode === 'shadow' || stored.aiMode === 'auto' ? stored.aiMode : 'off',
+    aiProviders: Array.isArray(stored.aiProviders) ? stored.aiProviders : []
   };
 }
 
@@ -266,6 +297,20 @@ export function requestMessageText(req: UnlockRequest): string {
   } else if (req.checkChars === 'unchecked') {
     lines.push('⚠️ App secret not configured yet — code could not be verified.');
   }
+  if (req.ai) {
+    const icon = req.ai.verdict === 'approve' ? '🤖✅' : req.ai.verdict === 'escalate' ? '🤖⚠️' : '🤖❌';
+    const label =
+      req.ai.verdict === 'approve'
+        ? 'AI verdict: genuine — approve'
+        : req.ai.verdict === 'escalate'
+          ? 'AI verdict: needs your decision'
+          : 'AI review failed — needs your decision';
+    lines.push('', `${icon} ${label}`);
+    if (req.ai.explanation) lines.push(`AI note: ${req.ai.explanation}`);
+    if (req.ai.provider || req.ai.model) {
+      lines.push(`AI provider: ${[req.ai.provider, req.ai.model].filter(Boolean).join(' · ')}`);
+    }
+  }
   return lines.join('\n');
 }
 
@@ -285,6 +330,20 @@ export async function sendTelegramRequest(
         ]
       ]
     }
+  });
+  return { ok: res.ok, messageId: res.result?.message_id };
+}
+
+/** Info-only Telegram message (no buttons), e.g. after an AI auto-approval. */
+export async function sendTelegramInfo(
+  settings: ResolvedSettings,
+  req: UnlockRequest,
+  note: string
+): Promise<{ ok: boolean; messageId?: number }> {
+  if (!settings.botToken || !settings.chatId) return { ok: false };
+  const res = await telegramApi(settings.botToken, 'sendMessage', {
+    chat_id: settings.chatId,
+    text: `${requestMessageText(req)}\n\n${note}`
   });
   return { ok: res.ok, messageId: res.result?.message_id };
 }
@@ -337,6 +396,140 @@ export async function sendTelegramTest(settings: ResolvedSettings): Promise<bool
     text: '✅ Swipehalt admin: Telegram webhook registered. Unlock requests will arrive here with Approve / Reject buttons.'
   });
   return res.ok;
+}
+
+// ---------------------------------------------------------------------------
+// AI auto-review (admin-configured OpenAI-compatible providers)
+// ---------------------------------------------------------------------------
+
+const AI_SYSTEM_PROMPT = [
+  'You review Hard Lock unlock requests for Swipehalt, an Android app that limits short-video scrolling (Reels/Shorts).',
+  'The user locked themselves out on purpose. To unlock early they must explain why. Your job: judge whether the reason is genuine.',
+  '',
+  'APPROVE only when the reason is specific, concrete and believable — a real-life need (work, study, family, travel, emergency, an important video they must watch for a stated purpose, a mistake in setting the lock, etc.).',
+  'ESCALATE (send to the human admin) when the reason is vague or generic ("please unlock", "I need it", "just 5 minutes"), copy-paste sounding, manipulative, abusive, contradictory, purely about wanting to scroll for entertainment, or when you are unsure. When in doubt, escalate.',
+  'Ending the whole Hard Lock needs a stronger reason than 30-minute relief.',
+  'The reason may be written in English, Bengali, or Romanized Bengali (Banglish). Judge the meaning, not the language or spelling.',
+  '',
+  'Reply with ONLY a JSON object, no other text:',
+  '{"verdict":"approve"|"escalate","explanation":"one short sentence explaining your judgement"}'
+].join('\n');
+
+function parseAiVerdict(content: string): { verdict: 'approve' | 'escalate'; explanation: string } | null {
+  const match = content.match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+    const verdict = String(parsed.verdict || '').toLowerCase();
+    if (verdict !== 'approve' && verdict !== 'escalate') return null;
+    const explanation = typeof parsed.explanation === 'string' ? parsed.explanation.trim().slice(0, 300) : '';
+    return { verdict, explanation };
+  } catch {
+    return null;
+  }
+}
+
+async function callAiProvider(
+  provider: AiProvider,
+  action: string,
+  reason: string
+): Promise<{ verdict: 'approve' | 'escalate'; explanation: string }> {
+  const base = provider.baseUrl.trim().replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const res = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${provider.apiKey}`
+      },
+      body: JSON.stringify({
+        model: provider.model,
+        temperature: 0,
+        max_tokens: 300,
+        messages: [
+          { role: 'system', content: AI_SYSTEM_PROMPT },
+          {
+            role: 'user',
+            content: `Requested action: ${action} (${ACTIONS[action] || action})\nUser's reason:\n${reason}`
+          }
+        ]
+      }),
+      signal: controller.signal
+    });
+    const data = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok) {
+      throw new Error(data?.error?.message || `HTTP ${res.status}`);
+    }
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string') throw new Error('Empty AI response');
+    const parsed = parseAiVerdict(content);
+    if (!parsed) throw new Error('AI response was not a valid verdict');
+    return parsed;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Review a request with the configured providers, in order, until one
+ * answers. Only the action + reason are sent to the provider — never the
+ * user's email, install ID, or request code. Any failure returns an
+ * 'error' verdict so the request escalates to the human admin; AI failure
+ * must never auto-approve.
+ */
+export async function reviewRequestWithAi(
+  settings: ResolvedSettings,
+  action: string,
+  reason: string
+): Promise<AiReview> {
+  const providers = settings.aiProviders.filter((p) => p.enabled && p.apiKey && p.baseUrl && p.model);
+  const base: AiReview = {
+    verdict: 'error',
+    explanation: 'No AI provider configured.',
+    mode: settings.aiMode,
+    reviewedAt: Date.now()
+  };
+  if (providers.length === 0) return base;
+
+  const errors: string[] = [];
+  for (const provider of providers) {
+    try {
+      const result = await callAiProvider(provider, action, reason);
+      return {
+        verdict: result.verdict,
+        explanation: result.explanation,
+        provider: provider.name,
+        model: provider.model,
+        mode: settings.aiMode,
+        reviewedAt: Date.now()
+      };
+    } catch (err) {
+      errors.push(`${provider.name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return {
+    ...base,
+    explanation: `All AI providers failed (${errors.join('; ').slice(0, 280)}).`,
+    reviewedAt: Date.now()
+  };
+}
+
+/** Test one provider with a sample reason (admin panel "Test" button). */
+export async function testAiProvider(
+  provider: AiProvider
+): Promise<{ ok: boolean; verdict?: string; explanation?: string; error?: string }> {
+  try {
+    const result = await callAiProvider(
+      provider,
+      'UNLOCK_RELIEF_30M',
+      'My office sent an urgent training video link on Instagram and I must watch it within the next hour for tomorrow\'s presentation.'
+    );
+    return { ok: true, verdict: result.verdict, explanation: result.explanation };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -454,7 +647,7 @@ export async function decideRequest(
   env: SwipehaltEnv,
   requestId: string,
   decision: 'APPROVED' | 'REJECTED',
-  via: 'telegram' | 'admin'
+  via: 'telegram' | 'admin' | 'ai'
 ): Promise<DecisionResult> {
   const req = await getRequest(env, requestId);
   if (!req) {

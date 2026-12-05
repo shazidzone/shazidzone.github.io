@@ -8,11 +8,15 @@ import {
   UnlockRequest,
   checkCharsValid,
   corsPreflight,
+  decideRequest,
+  getRequest,
   jsonResponse,
   newRequestId,
   resolveSettings,
+  reviewRequestWithAi,
   saveRequest,
   sendAdminCopyEmail,
+  sendTelegramInfo,
   sendTelegramRequest
 } from '../../src/utils/swipehalt';
 
@@ -149,9 +153,78 @@ export const onRequestPost = async (context: {
     checkChars
   };
 
+  // AI auto-review (admin-configured providers). Only the action + reason
+  // leave the server. 'auto' + genuine verdict approves instantly;
+  // anything else escalates to the admin on Telegram with buttons.
+  if (settings.aiMode !== 'off') {
+    unlockRequest.ai = await reviewRequestWithAi(settings, action, reason);
+  }
+
   await saveRequest(env, unlockRequest);
 
-  // Notify admin on Telegram with Approve / Reject buttons.
+  const aiLines = unlockRequest.ai
+    ? [
+        '',
+        `AI verdict: ${unlockRequest.ai.verdict} (mode: ${unlockRequest.ai.mode})`,
+        `AI note: ${unlockRequest.ai.explanation}`,
+        `AI provider: ${[unlockRequest.ai.provider, unlockRequest.ai.model].filter(Boolean).join(' · ') || '—'}`
+      ]
+    : [];
+
+  // Auto-approve path: AI judged the reason genuine.
+  if (settings.aiMode === 'auto' && unlockRequest.ai?.verdict === 'approve') {
+    const result = await decideRequest(env, unlockRequest.requestId, 'APPROVED', 'ai');
+    if (result.ok && result.status === 'APPROVED') {
+      const fresh = (await getRequest(env, unlockRequest.requestId)) || unlockRequest;
+      const note = result.emailSent
+        ? `✅ AI auto-approved — PIN emailed to ${userEmail}.`
+        : `✅ AI auto-approved — PIN email failed (${result.emailError || 'unknown error'}).\nPIN: ${result.pin}\nForward it manually to ${userEmail}.`;
+      const telegram = await sendTelegramInfo(settings, fresh, note);
+      if (telegram.ok && telegram.messageId) {
+        fresh.telegramMessageId = telegram.messageId;
+        fresh.telegramChatId = settings.chatId;
+        await saveRequest(env, fresh);
+      }
+      const emailCopy = await sendAdminCopyEmail(
+        env,
+        `Swipehalt unlock request ${code} — AI auto-approved`,
+        [
+          `Install ID: ${installId}`,
+          `Request code: ${code}`,
+          `Action: ${action} (${ACTIONS[action]})`,
+          `User email: ${userEmail}`,
+          '',
+          'Reason:',
+          reason,
+          ...aiLines,
+          '',
+          result.emailSent
+            ? 'Outcome: AI auto-approved, PIN emailed to the user.'
+            : `Outcome: AI auto-approved, PIN email failed (${result.emailError || 'unknown error'}) — PIN sent to admin on Telegram for manual forwarding.`,
+          'Code expires 2 hours after creation in the app.'
+        ]
+      );
+      if (!telegram.ok && !emailCopy.ok) {
+        return jsonResponse(
+          {
+            ok: false,
+            code: 'DELIVERY_FAILED',
+            error:
+              'Your request was saved but we could not notify the admin right now. Please also email support@shazid.me with your request code.'
+          },
+          502
+        );
+      }
+      return jsonResponse({
+        ok: true,
+        requestId: unlockRequest.requestId,
+        message: 'Your unlock request has been received.'
+      });
+    }
+    // Auto-approve failed (e.g. secret missing) — fall through to manual flow.
+  }
+
+  // Manual path: notify admin on Telegram with Approve / Reject buttons.
   const telegram = await sendTelegramRequest(settings, unlockRequest);
   if (telegram.ok && telegram.messageId) {
     unlockRequest.telegramMessageId = telegram.messageId;
@@ -171,6 +244,7 @@ export const onRequestPost = async (context: {
       '',
       'Reason:',
       reason,
+      ...aiLines,
       '',
       'Approve or reject from Telegram, or in the web admin panel:',
       'https://ogrolabs.dev/swipehalt/admin',

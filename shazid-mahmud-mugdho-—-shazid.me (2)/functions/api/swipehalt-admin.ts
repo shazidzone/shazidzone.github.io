@@ -1,6 +1,8 @@
 import { SlidingWindowRateLimiter } from '../../src/utils/contactValidation';
 import {
   ACTIONS,
+  AiMode,
+  AiProvider,
   INSTALL_ID_RE,
   REQUEST_CODE_RE,
   SwipehaltEnv,
@@ -15,7 +17,8 @@ import {
   registerTelegramWebhook,
   resolveSettings,
   saveStoredSettings,
-  sendTelegramTest
+  sendTelegramTest,
+  testAiProvider
 } from '../../src/utils/swipehalt';
 
 /**
@@ -46,6 +49,27 @@ function timingSafeEqual(a: string, b: string): boolean {
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Settings view for the admin panel — secret values are never included. */
+function publicSettings(settings: Awaited<ReturnType<typeof resolveSettings>>) {
+  return {
+    hasBotToken: Boolean(settings.botToken),
+    chatId: settings.chatId,
+    hasAppSecret: Boolean(settings.appSecret),
+    secretSource: settings.secretSource,
+    strictCheckChars: settings.strictCheckChars,
+    webhookRegisteredAt: settings.webhookRegisteredAt,
+    aiMode: settings.aiMode,
+    aiProviders: settings.aiProviders.map((p) => ({
+      id: p.id,
+      name: p.name,
+      baseUrl: p.baseUrl,
+      model: p.model,
+      enabled: p.enabled,
+      hasApiKey: Boolean(p.apiKey)
+    }))
+  };
 }
 
 async function isAuthorized(request: Request, env: SwipehaltEnv): Promise<boolean> {
@@ -105,14 +129,7 @@ export const onRequestPost = async (context: {
     return jsonResponse({
       ok: true,
       requests,
-      settings: {
-        hasBotToken: Boolean(settings.botToken),
-        chatId: settings.chatId,
-        hasAppSecret: Boolean(settings.appSecret),
-        secretSource: settings.secretSource,
-        strictCheckChars: settings.strictCheckChars,
-        webhookRegisteredAt: settings.webhookRegisteredAt
-      }
+      settings: publicSettings(settings)
     });
   }
 
@@ -168,18 +185,52 @@ export const onRequestPost = async (context: {
       stored.strictCheckChars = body.strictCheckChars;
     }
 
+    if (body.aiMode === 'off' || body.aiMode === 'shadow' || body.aiMode === 'auto') {
+      stored.aiMode = body.aiMode as AiMode;
+    }
+
+    // AI providers: full list replacement. Blank apiKey = keep the stored
+    // key for that provider id; a new provider must include its key.
+    if (Array.isArray(body.aiProviders)) {
+      if (body.aiProviders.length > 10) {
+        return jsonResponse(
+          { ok: false, code: 'VALIDATION_ERROR', error: 'At most 10 AI providers.' },
+          422
+        );
+      }
+      const existing = new Map((stored.aiProviders || []).map((p) => [p.id, p]));
+      const providers: AiProvider[] = [];
+      for (const raw of body.aiProviders) {
+        const item = (raw ?? {}) as Record<string, unknown>;
+        const id =
+          typeof item.id === 'string' && /^[a-z0-9-]{4,40}$/i.test(item.id)
+            ? item.id
+            : `p${Math.random().toString(16).slice(2, 10)}`;
+        const name = typeof item.name === 'string' ? item.name.trim().slice(0, 60) : '';
+        const baseUrl = typeof item.baseUrl === 'string' ? item.baseUrl.trim().replace(/\/+$/, '') : '';
+        const model = typeof item.model === 'string' ? item.model.trim().slice(0, 120) : '';
+        const apiKeyInput = typeof item.apiKey === 'string' ? item.apiKey.trim() : '';
+        const apiKey = apiKeyInput || existing.get(id)?.apiKey || '';
+        if (!name || !model || !apiKey || !/^https:\/\/[^\s]+$/.test(baseUrl)) {
+          return jsonResponse(
+            {
+              ok: false,
+              code: 'VALIDATION_ERROR',
+              error: `AI provider "${name || '(unnamed)'}" needs a name, an https:// base URL, a model, and an API key.`
+            },
+            422
+          );
+        }
+        providers.push({ id, name, baseUrl, model, apiKey, enabled: item.enabled !== false });
+      }
+      stored.aiProviders = providers;
+    }
+
     await saveStoredSettings(env, stored);
     const settings = await resolveSettings(env);
     return jsonResponse({
       ok: true,
-      settings: {
-        hasBotToken: Boolean(settings.botToken),
-        chatId: settings.chatId,
-        hasAppSecret: Boolean(settings.appSecret),
-        secretSource: settings.secretSource,
-        strictCheckChars: settings.strictCheckChars,
-        webhookRegisteredAt: settings.webhookRegisteredAt
-      }
+      settings: publicSettings(settings)
     });
   }
 
@@ -217,6 +268,21 @@ export const onRequestPost = async (context: {
     await saveStoredSettings(env, stored);
     const testSent = await sendTelegramTest(settings);
     return jsonResponse({ ok: true, webhookRegisteredAt: stored.webhookRegisteredAt, testSent });
+  }
+
+  // --- Test one saved AI provider with a sample reason ----------------------
+  if (action === 'testAiProvider') {
+    const providerId = typeof body.providerId === 'string' ? body.providerId : '';
+    const settings = await resolveSettings(env);
+    const provider = settings.aiProviders.find((p) => p.id === providerId);
+    if (!provider) {
+      return jsonResponse(
+        { ok: false, code: 'NOT_FOUND', error: 'Provider not found — save it first, then test.' },
+        404
+      );
+    }
+    const result = await testAiProvider(provider);
+    return jsonResponse({ ...result }, result.ok ? 200 : 502);
   }
 
   // --- Manual PIN fallback generator -----------------------------------------
