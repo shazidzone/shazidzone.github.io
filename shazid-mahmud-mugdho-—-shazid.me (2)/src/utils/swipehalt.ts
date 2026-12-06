@@ -110,6 +110,8 @@ export interface UnlockRequest {
   telegramMessageId?: number;
   telegramChatId?: string;
   ai?: AiReview;
+  /** Set when a repeat-request guardrail forced manual approval. */
+  guardrailNote?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +317,9 @@ export function requestMessageText(req: UnlockRequest): string {
     if (req.ai.provider || req.ai.model) {
       lines.push(`AI provider: ${[req.ai.provider, req.ai.model].filter(Boolean).join(' · ')}`);
     }
+  }
+  if (req.guardrailNote) {
+    lines.push('', `⚠️ ${req.guardrailNote}`);
   }
   return lines.join('\n');
 }

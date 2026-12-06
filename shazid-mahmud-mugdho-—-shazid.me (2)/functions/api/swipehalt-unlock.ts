@@ -11,6 +11,7 @@ import {
   decideRequest,
   getRequest,
   jsonResponse,
+  listRequests,
   newRequestId,
   resolveSettings,
   reviewRequestWithAi,
@@ -141,6 +142,34 @@ export const onRequestPost = async (context: {
     }
   }
 
+  // History checks (server-side only; nothing extra is sent to the AI).
+  const history = await listRequests(env, 200);
+  const now = Date.now();
+
+  // Duplicate submission of the same code from the same install: return the
+  // existing request's outcome instead of creating a second record/PIN.
+  const duplicate = history.find(
+    (r) => r.installId === installId && r.code === code && now - r.createdAt < 24 * 60 * 60 * 1000
+  );
+  if (duplicate) {
+    return jsonResponse({
+      ok: true,
+      requestId: duplicate.requestId,
+      message: 'Your unlock request has been received.'
+    });
+  }
+
+  // Repeat-request guardrail: if this install already got an approved
+  // unlock in the last 24 hours, AI auto-approve is disabled for this
+  // request and the admin decides manually on Telegram. The manual path
+  // always remains, so a genuine user is never locked out.
+  const approvedLast24h = history.filter(
+    (r) =>
+      r.installId === installId &&
+      r.status === 'APPROVED' &&
+      now - (r.decidedAt ?? r.createdAt) < 24 * 60 * 60 * 1000
+  ).length;
+
   const unlockRequest: UnlockRequest = {
     requestId: newRequestId(),
     installId,
@@ -149,8 +178,14 @@ export const onRequestPost = async (context: {
     userEmail,
     reason,
     status: 'PENDING',
-    createdAt: Date.now(),
-    checkChars
+    createdAt: now,
+    checkChars,
+    ...(approvedLast24h >= 1
+      ? {
+          guardrailNote:
+            'Repeat request: this install already received an approved unlock in the last 24 hours. AI auto-approve is off for this request — your manual decision is needed.'
+        }
+      : {})
   };
 
   // AI auto-review (admin-configured providers). Only the action + reason
@@ -170,9 +205,16 @@ export const onRequestPost = async (context: {
         `AI provider: ${[unlockRequest.ai.provider, unlockRequest.ai.model].filter(Boolean).join(' · ') || '—'}`
       ]
     : [];
+  if (unlockRequest.guardrailNote) {
+    aiLines.push('', `Guardrail: ${unlockRequest.guardrailNote}`);
+  }
 
-  // Auto-approve path: AI judged the reason genuine.
-  if (settings.aiMode === 'auto' && unlockRequest.ai?.verdict === 'approve') {
+  // Auto-approve path: AI judged the reason genuine (and no repeat guardrail).
+  if (
+    settings.aiMode === 'auto' &&
+    unlockRequest.ai?.verdict === 'approve' &&
+    !unlockRequest.guardrailNote
+  ) {
     const result = await decideRequest(env, unlockRequest.requestId, 'APPROVED', 'ai');
     if (result.ok && result.status === 'APPROVED') {
       const fresh = (await getRequest(env, unlockRequest.requestId)) || unlockRequest;
